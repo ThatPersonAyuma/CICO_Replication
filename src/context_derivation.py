@@ -25,6 +25,16 @@ def non_linear_func(val: float, factor: float = 0.75, start: float=0.1, end: flo
         return start+(end-start)*(pow(val, 1/(1-2*factor)))
     
 def tiling_and_weight(tileData: TilingData, keypoints: list[cv2.KeyPoint], weight: float):
+    """_summary_
+
+    Args:
+        tileData (TilingData): _description_
+        keypoints (list[cv2.KeyPoint]): _description_
+        weight (float): _description_
+
+    Returns:
+        _type_: _description_
+    """
     feature_width = tileData.feature_width
     feature_height = tileData.feature_height
     tile_size = tileData.tile_size
@@ -85,4 +95,5 @@ img = cv2.imread("sample4.png", cv2.IMREAD_GRAYSCALE)
 WEIGHTS = [1/3,1/3,1/3] # Sum must equal 1 and not exceed 1
 assert(sum(WEIGHTS)<=1)
 assert(not (img is None))
+print(f"Shape: {img.shape}, tiles: ({img.shape[0]/64},{img.shape[1]/64})")
 print(extract_feature(img=img, tile_size=64, weights=WEIGHTS))

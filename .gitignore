@@ -2,6 +2,7 @@
 *
 !src
 !src/*
+!src/*/*
 !.gitignore
 !README.md
 !.gitignore.example
