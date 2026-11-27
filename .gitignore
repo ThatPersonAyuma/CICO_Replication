@@ -7,3 +7,8 @@
 !README.md
 !.gitignore.example
 !requirements.txt
+!data
+!data/*
+!.gitattributes
+!datasets
+!datasets/*
