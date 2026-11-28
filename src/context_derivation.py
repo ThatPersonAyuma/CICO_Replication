@@ -1,87 +1,65 @@
-"""Context derivation for CICO-style tile compression.
-
-The module turns an image into a per-tile importance/quality grid using the
-low-level features from the CICO paper (FAST, STAR, ORB).  The original demo
-code is kept under ``__main__`` so the module can be imported safely by the
-JPEG and DeepCOD codecs.
-
-The public entry point for the codecs is :func:`extract_quality_grid`, which
-returns a ``numpy`` array with one quality value per tile.  Values are in
-``[0, 1]`` (or the configured ``[start, end]`` range of
-:func:`non_linear_func`).
-"""
-
-from __future__ import annotations
-
-import argparse
-import math
-import warnings
-from pathlib import Path
-from typing import Iterable, Sequence
-
 import cv2
+import warnings
+
 import numpy as np
-
-__all__ = [
-    "TilingData",
-    "extract_feature",
-    "extract_quality_grid",
-    "non_linear_func",
-    "normalize_quality_grid",
-    "quality_grid_shape",
-    "tile_boxes",
-    "tiling_and_weight",
-]
-
-
-class TilingData:
-    """Geometry of the tile grid used by the feature-density map."""
-
-    def __init__(self, feature_width: int, feature_height: int, tile_size: int) -> None:
-        if feature_width < 1 or feature_height < 1:
-            raise ValueError("feature_width and feature_height must be positive")
-        if tile_size < 1:
-            raise ValueError("tile_size must be positive")
-        self.feature_width = int(feature_width)
-        self.feature_height = int(feature_height)
-        self.tile_size = int(tile_size)
-
-
-def non_linear_func(
-    val: float,
-    factor: float = 0.75,
-    start: float = 0.1,
-    end: float = 0.9,
-) -> float:
-    """Map a feature density in ``[0, 1]`` to a compression quality.
-
-    This is the nonlinear function from the CICO paper.  ``factor`` controls
-    the curve (``0.5`` is linear, values above/below bend it), while ``start``
-    and ``end`` are the output bounds.
-    """
-
-    if not 0.0 <= factor <= 1.0:
-        raise ValueError("factor must be in [0, 1]")
-    value = min(max(float(val), 0.0), 1.0)
-    if factor >= 0.5:
-        exponent = 2.0 * factor - 1.0
-    else:
-        exponent = 1.0 / (1.0 - 2.0 * factor)
-    return start + (end - start) * (value**exponent)
-
 
 _STAR_FALLBACK_WARNED = False
 
+class TilingData:
+    def __init__(self, feature_width: int, feature_height: int, tile_size: int) -> None:
+        self.feature_width = feature_width
+        self.feature_height = feature_height
+        self.tile_size = tile_size
+    
 
-def _star_detector():
-    """Return a STAR detector, falling back to SIFT when contrib is missing.
+def non_linear_func(val: float, factor: float = 0.75, start: float=0.1, end: float=0.9)->float:
+    """A non linear function from the paper
 
-    ``opencv-python`` does not ship ``cv2.xfeatures2d``; the project
-    requirements include ``opencv-contrib-python``, but environments that
-    only have the main package should still be usable.  SIFT is the closest
-    available blob-like detector and keeps the same three-feature interface.
+    Args:
+        val (float): the input value (tile value) value in [0,1]
+        factor (float, optional): beta zero or factor, this describe the grafik of the value. Defaults to 0.25.
+        start (float, optional): beta one, this is start value. Defaults to 0.1.
+        end (float, optional): beta two, this is the end value. Defaults to 0.9.
+
+    Returns:
+        float: value in range of [start, end] or [end, start] if start > end
     """
+    if (factor>=0.5):
+        return start+(end-start)*(pow(val, 2*factor-1))
+    else:
+        return start+(end-start)*(pow(val, 1/(1-2*factor)))
+    
+def tiling_and_weight(tileData: TilingData, keypoints: list[cv2.KeyPoint], weight: float):
+    """_summary_
 
+    Args:
+        tileData (TilingData): _description_
+        keypoints (list[cv2.KeyPoint]): _description_
+        weight (float): _description_
+
+    Returns:
+        _type_: _description_
+    """
+    feature_width = tileData.feature_width
+    feature_height = tileData.feature_height
+    tile_size = tileData.tile_size
+    feature_map = [[0.0] * feature_width for _ in range(feature_height)]
+    total = 0
+    # Accumulate
+    for point in keypoints:
+        x, y = point.pt
+        x//=tile_size;y//=tile_size
+        feature_map[int(y)][int(x)]+=1
+        total+=1
+    # Normalize
+    if (total>0):
+        for i in range(feature_height):
+            for j in range(feature_width):
+                feature_map[i][j]*=(weight/total)
+    return feature_map
+    
+def _star_detector():
+    """Return a STAR detector, fallback to SIFT when contrib is missing."""
     global _STAR_FALLBACK_WARNED
     xfeatures = getattr(cv2, "xfeatures2d", None)
     if xfeatures is not None and hasattr(xfeatures, "StarDetector_create"):
@@ -104,187 +82,74 @@ def _star_detector():
         _STAR_FALLBACK_WARNED = True
     return None
 
-
-def tiling_and_weight(
-    tileData: TilingData,
-    keypoints: Sequence[cv2.KeyPoint],
-    weight: float,
-) -> list[list[float]]:
-    """Accumulate keypoints into a tile grid and normalize by keypoint count."""
-
-    feature_width = tileData.feature_width
-    feature_height = tileData.feature_height
-    tile_size = tileData.tile_size
-    feature_map = [[0.0] * feature_width for _ in range(feature_height)]
-    total = 0
-
-    for point in keypoints:
-        x, y = point.pt
-        tile_x = int(x // tile_size)
-        tile_y = int(y // tile_size)
-        if 0 <= tile_x < feature_width and 0 <= tile_y < feature_height:
-            feature_map[tile_y][tile_x] += 1.0
-            total += 1
-
-    if total > 0:
-        scale = float(weight) / total
-        for row in feature_map:
-            for index in range(feature_width):
-                row[index] *= scale
-    return feature_map
-
-
-def extract_feature(
-    img: cv2.typing.MatLike,
-    tile_size: int,
-    weights: Sequence[float],
-    *,
-    pad: bool = False,
-) -> list[list[float]] | None:
-    """Extract a merged per-tile quality map.
-
-    Args:
-        img: BGR (or grayscale) image.
-        tile_size: Side length of a square tile in pixels.
-        weights: Three non-negative feature weights (FAST, STAR, ORB) whose
-            sum must not exceed 1.
-        pad: If the image dimensions are not divisible by ``tile_size``,
-            reflect-pad the image instead of returning ``None``.
-
-    Returns:
-        A ``feature_height x feature_width`` list of lists, or ``None`` when
-        ``pad=False`` and the dimensions are not divisible.
-    """
-
-    if img is None:
-        raise ValueError("img must not be None")
-    if tile_size < 1:
-        raise ValueError("tile_size must be positive")
-    weights = [float(weight) for weight in weights]
-    if len(weights) < 3:
-        raise ValueError("weights must contain at least three values")
-    if any(weight < 0 for weight in weights):
-        raise ValueError("weights must be non-negative")
-    if sum(weights) > 1.0 + 1e-9:
-        raise ValueError("weights must sum to at most 1")
-
+def extract_feature(img: cv2.typing.MatLike, tile_size: int, weights: list[float])->list[list[float]] | None:
     height, width = img.shape[:2]
-    if width < 1 or height < 1:
-        raise ValueError("image dimensions must be positive")
-    if width % tile_size != 0 or height % tile_size != 0:
-        if not pad:
-            print(
-                f"Error: Size of the image cannot be divided evenly with image "
-                f"width: {width} and height: {height} on tile size of {tile_size}"
-            )
-            return None
-        pad_width = (-width) % tile_size
-        pad_height = (-height) % tile_size
-        img = cv2.copyMakeBorder(
-            img,
-            0,
-            pad_height,
-            0,
-            pad_width,
-            cv2.BORDER_REFLECT_101,
+    if (width%tile_size!=0 or height%tile_size!=0):
+        print(
+            f"Error: Size of the image cannot be divided evenly with image width: {width} "
+            f"and height: {height} on tile size of {tile_size}"
         )
-        height, width = img.shape[:2]
-
-    feature_width = width // tile_size
-    feature_height = height // tile_size
-    tiling_data = TilingData(
+        return 
+    feature_width, feature_height = width//tile_size, height//tile_size
+    tilingData = TilingData(
         feature_width=feature_width,
         feature_height=feature_height,
-        tile_size=tile_size,
+        tile_size=tile_size
     )
-
-    if img.ndim == 3:
-        if img.shape[2] == 4:
-            img = img[..., :3]
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    elif img.ndim == 2:
-        gray = img
-    else:
-        raise ValueError(f"expected a 2-D or 3-D image, got shape {img.shape}")
-
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    # Get features
     fast = cv2.FastFeatureDetector_create(threshold=25, nonmaxSuppression=True)
     kp_fast: list[cv2.KeyPoint] = fast.detect(gray, None)
-    fm_fast = tiling_and_weight(tiling_data, kp_fast, weights[0])
-
+    fm_fast = tiling_and_weight(tileData=tilingData, keypoints=kp_fast, weight=weights[0])
+    # 2. Deteksi dengan STAR (membutuhkan opencv-contrib-python)
     star = _star_detector()
     kp_star: list[cv2.KeyPoint] = star.detect(gray, None) if star is not None else []
-    fm_star = tiling_and_weight(tiling_data, kp_star, weights[1])
-
+    fm_star = tiling_and_weight(tileData=tilingData, keypoints=kp_star, weight=weights[1])
+    # 3. Deteksi dengan ORB (sebagai pembanding)
     orb = cv2.ORB_create(nfeatures=500)
     kp_orb: list[cv2.KeyPoint] = orb.detect(gray, None)
-    fm_orb = tiling_and_weight(tiling_data, kp_orb, weights[2])
-
-    return [
+    fm_orb = tiling_and_weight(tileData=tilingData, keypoints=kp_orb, weight=weights[2])
+    # Merge
+    comp_qual: list[list[float]] = [
         [
-            non_linear_func(val=x + y + z)
-            for x, y, z in zip(fm_fast[i], fm_star[i], fm_orb[i])
+            non_linear_func(val=x+y+z)
+            for x,y,z in zip(fm_fast[i], fm_star[i], fm_orb[i])
         ]
         for i in range(feature_height)
     ]
+    
+    return comp_qual
 
-
+# Bridge dipakai oleh JPEG lewat compress_jpeg_from_cico.
 def extract_quality_grid(
     img: cv2.typing.MatLike,
     tile_size: int,
-    weights: Sequence[float] = (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0),
+    weights: tuple[float, float, float] = (1/3, 1/3, 1/3),
     *,
     pad: bool = True,
-) -> np.ndarray | None:
-    """Return the per-tile quality map as a float32 ``numpy`` array."""
-
-    quality = extract_feature(img, tile_size, weights, pad=pad)
+):
+    """Return per-tile CICO quality grid. Non-divisible images are padded."""
+    if tile_size < 1:
+        raise ValueError("tile_size harus lebih dari 0")
+    height, width = img.shape[:2]
+    source = img
+    if pad:
+        pad_h = (-height) % tile_size
+        pad_w = (-width) % tile_size
+        if pad_h or pad_w:
+            source = cv2.copyMakeBorder(
+                img, 0, pad_h, 0, pad_w, cv2.BORDER_REPLICATE
+            )
+    quality = extract_feature(source, tile_size, list(weights))
     if quality is None:
         return None
-    return np.asarray(quality, dtype=np.float32)
-
-
-def quality_grid_shape(width: int, height: int, tile_size: int) -> tuple[int, int]:
-    """Return ``(rows, columns)`` for a tile grid covering an image."""
-
-    if width < 1 or height < 1:
-        raise ValueError("width and height must be positive")
-    if tile_size < 1:
-        raise ValueError("tile_size must be positive")
-    return math.ceil(height / tile_size), math.ceil(width / tile_size)
-
-
-def tile_boxes(
-    width: int,
-    height: int,
-    tile_size: int,
-) -> Iterable[tuple[int, int, int, int]]:
-    """Yield ``(left, upper, right, lower)`` boxes covering the image.
-
-    Edge tiles are clipped to the image, so non-divisible dimensions do not
-    lose pixels.
-    """
-
-    if width < 1 or height < 1:
-        raise ValueError("width and height must be positive")
-    if tile_size < 1:
-        raise ValueError("tile_size must be positive")
-    for top in range(0, height, tile_size):
-        for left in range(0, width, tile_size):
-            yield (
-                left,
-                top,
-                min(left + tile_size, width),
-                min(top + tile_size, height),
-            )
-
+    rows = (height + tile_size - 1) // tile_size
+    columns = (width + tile_size - 1) // tile_size
+    grid = np.asarray(quality, dtype=np.float32)
+    return grid[:rows, :columns]
 
 def normalize_quality_grid(grid: np.ndarray) -> np.ndarray:
-    """Min-max normalize a quality grid to ``[0, 1]``.
-
-    A constant grid is mapped to ``0.5`` so callers can use a mid-range
-    quality instead of dividing by zero.
-    """
-
+    """Min-max normalize a quality grid to [0, 1]."""
     array = np.asarray(grid, dtype=np.float32)
     if array.size == 0:
         return array
@@ -296,41 +161,10 @@ def normalize_quality_grid(grid: np.ndarray) -> np.ndarray:
         return np.full_like(array, 0.5)
     return (array - low) / (high - low)
 
-
-def _main() -> int:
-    parser = argparse.ArgumentParser(description="Visualize a CICO quality grid.")
-    parser.add_argument(
-        "image",
-        nargs="?",
-        type=Path,
-        default=Path("sample4.png"),
-        help="input image (default: sample4.png)",
-    )
-    parser.add_argument("--tile-size", type=int, default=64)
-    parser.add_argument(
-        "--weights",
-        type=float,
-        nargs=3,
-        default=(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0),
-        metavar=("FAST", "STAR", "ORB"),
-    )
-    args = parser.parse_args()
-
-    image = cv2.imread(str(args.image))
-    if image is None:
-        parser.error(f"cannot read image: {args.image}")
-    grid = extract_quality_grid(
-        image,
-        tile_size=args.tile_size,
-        weights=args.weights,
-        pad=True,
-    )
-    assert grid is not None
-    print(f"image: {image.shape[1]}x{image.shape[0]}")
-    print(f"grid: {grid.shape[1]}x{grid.shape[0]} tiles of {args.tile_size}px")
-    print(f"quality: min={grid.min():.3f}, max={grid.max():.3f}, mean={grid.mean():.3f}")
-    return 0
-
-
 if __name__ == "__main__":
-    raise SystemExit(_main())
+    img = cv2.imread("sample4.png", cv2.IMREAD_GRAYSCALE)
+    WEIGHTS = [1/3,1/3,1/3] # Sum must equal 1 and not exceed 1
+    assert(sum(WEIGHTS)<=1)
+    assert(not (img is None))
+    print(f"Shape: {img.shape}, tiles: ({img.shape[0]/64},{img.shape[1]/64})")
+    print(extract_feature(img=img, tile_size=64, weights=WEIGHTS))
