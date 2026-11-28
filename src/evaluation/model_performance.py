@@ -1,8 +1,7 @@
 from pathlib import Path
 from sklearn.metrics import accuracy_score
 import pandas as pd
-from ai.yolo_inference import get_model
-from evaluation.model_performance import get_top1_prediction
+from src.ai.yolo_inference import get_model
 # Top 1 accuracy
 def get_top1_prediction(model, image_path: str)->int:
     results = model(image_path)

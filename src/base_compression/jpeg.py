@@ -180,6 +180,7 @@ def compress_jpeg_from_cico(
             })
 
     tiles = dynamic_tile_jpeg_compression(image_path, tile_configs)
+    
     size_bytes = sum(tile["size_bytes"] for tile in tiles)
     raw_size_bytes = width * height * 3
 
