@@ -1,5 +1,10 @@
 from PIL import Image
+import importlib.util
 import io
+from pathlib import Path
+import numpy as np
+
+_CONTEXT_MODULE = None
 
 def dynamic_tile_jpeg_compression(image_path, tile_configs):
     """
@@ -57,6 +62,137 @@ def reconstruct_image_from_tiles(compressed_tiles, original_size):
         canvas.paste(tile_img, box)
         
     return canvas
+
+# --- Bridge CICO ke JPEG ---
+def compress_jpeg_from_cico(
+    image_path,
+    quality_grid=None,
+    tile_size=64,
+    minimum_quality=15,
+    maximum_quality=90,
+):
+    """
+    Mengompres gambar dengan quality grid dari CICO.
+
+    Parameters:
+    - image_path (str): Path ke file gambar input.
+    - quality_grid (array/list, optional): Quality CICO 0..1, bisa 2D
+      (baris, kolom) atau flat urutan baris. Kalau None, grid dihitung
+      dari src/context_derivation.py.
+    - tile_size (int): Ukuran tile persegi.
+    - minimum_quality (int): Batas bawah JPEG quality.
+    - maximum_quality (int): Batas atas JPEG quality.
+
+    Returns:
+    - dict: Tile terkompresi, quality grid, ukuran, BPP, dan compression ratio.
+    """
+    global _CONTEXT_MODULE
+
+    if tile_size < 1:
+        raise ValueError("tile_size harus lebih dari 0")
+    if not 1 <= minimum_quality <= maximum_quality <= 95:
+        raise ValueError(
+            "JPEG quality harus memenuhi 1 <= minimum <= maximum <= 95"
+        )
+
+    with Image.open(image_path) as image:
+        width, height = image.size
+
+    rows = (height + tile_size - 1) // tile_size
+    columns = (width + tile_size - 1) // tile_size
+
+    if quality_grid is None:
+        if _CONTEXT_MODULE is None:
+            module_path = (
+                Path(__file__).resolve().parents[1] / "context_derivation.py"
+            )
+            spec = importlib.util.spec_from_file_location(
+                "_cico_context_derivation",
+                module_path,
+            )
+            if spec is None or spec.loader is None:
+                raise ImportError(f"tidak bisa memuat {module_path}")
+            module = importlib.util.module_from_spec(spec)
+            try:
+                spec.loader.exec_module(module)
+            except ModuleNotFoundError as exc:
+                raise ImportError(
+                    "context derivation membutuhkan OpenCV "
+                    "(install opencv-python atau opencv-contrib-python)"
+                ) from exc
+            _CONTEXT_MODULE = module
+
+        with Image.open(image_path) as image:
+            rgb = np.array(image.convert("RGB"), dtype=np.uint8)
+        bgr = np.ascontiguousarray(rgb[..., ::-1])
+        grid = _CONTEXT_MODULE.extract_quality_grid(
+            bgr,
+            tile_size=tile_size,
+            pad=True,
+        )
+        if grid is None:
+            raise RuntimeError("context derivation tidak menghasilkan quality grid")
+        grid = _CONTEXT_MODULE.normalize_quality_grid(grid)
+    else:
+        grid = np.asarray(quality_grid, dtype=np.float32)
+
+    if grid.ndim == 1:
+        if grid.size != rows * columns:
+            raise ValueError(
+                "quality grid flat harus berisi satu nilai per tile: "
+                f"{grid.size} != {rows * columns}"
+            )
+        grid = grid.reshape(rows, columns)
+    elif grid.ndim == 2:
+        if grid.shape[0] < rows or grid.shape[1] < columns:
+            raise ValueError(
+                "quality grid lebih kecil dari grid tile gambar: "
+                f"{grid.shape} vs {(rows, columns)}"
+            )
+        grid = grid[:rows, :columns]
+    else:
+        raise ValueError("quality_grid harus berupa array 1D atau 2D")
+
+    if not np.isfinite(grid).all():
+        raise ValueError("quality grid harus berisi nilai finite")
+    if grid.min() < 0.0 or grid.max() > 1.0:
+        raise ValueError("quality grid harus berada di rentang 0..1")
+
+    tile_configs = []
+    for top in range(0, height, tile_size):
+        for left in range(0, width, tile_size):
+            right = min(left + tile_size, width)
+            bottom = min(top + tile_size, height)
+            quality = float(grid[top // tile_size, left // tile_size])
+            jpeg_quality = int(
+                round(
+                    minimum_quality
+                    + quality * (maximum_quality - minimum_quality)
+                )
+            )
+            jpeg_quality = max(
+                minimum_quality,
+                min(maximum_quality, jpeg_quality),
+            )
+            tile_configs.append({
+                "box": (left, top, right, bottom),
+                "quality": jpeg_quality,
+            })
+
+    tiles = dynamic_tile_jpeg_compression(image_path, tile_configs)
+    size_bytes = sum(tile["size_bytes"] for tile in tiles)
+    raw_size_bytes = width * height * 3
+
+    return {
+        "tiles": tiles,
+        "quality_grid": grid,
+        "original_size": (width, height),
+        "tile_size": tile_size,
+        "size_bytes": size_bytes,
+        "raw_size_bytes": raw_size_bytes,
+        "bpp": (size_bytes * 8.0) / (width * height),
+        "compression_ratio": raw_size_bytes / size_bytes if size_bytes else 0.0,
+    }
 
 # --- Contoh Penggunaan ---
 if __name__ == "__main__":
