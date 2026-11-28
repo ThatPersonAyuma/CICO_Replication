@@ -5,22 +5,32 @@ from PIL import Image
 import cv2
 import numpy as np
 
+from base_compression.jpeg import compress_jpeg_from_cico, dynamic_tile_jpeg_compression, reconstruct_image_from_tiles
 from evaluation.comp_performance import get_bpp
 from evaluation.visual import getMSSISM, getPSNR
 # region CONSTANT
 KODAK_DIR = "datasets/kodak"
 KODAK_OUTPUT = "compressed/kodak"
 COMPRESSED_OUTPUT = "compressed"
+TILE_CONFIG = 
 # endregion
 
 def compress_jpeg(ori_img: Image.Image)->Image.Image:
-    pass
+    
+    
 def compress_cicoj(ori_img: Image.Image)->Image.Image:
-    pass
+    start = perf_counter()
+    compressedImage = compression_algo(original_image)
+    end = perf_counter()
+    exec_time_data.update({compression:start-end})
+    compress_jpeg_from_cico()
+    
 def compress_deepcod(ori_img: Image.Image)->Image.Image:
-    pass
+    
+    
 def compress_cicoc(ori_img: Image.Image)->Image.Image:
-    pass
+    
+    
 
 def converter(pil_image: Image.Image)->cv2.typing.MatLike:
     numpy_image = np.array(pil_image)
@@ -44,10 +54,7 @@ def compress_dataset():
         for compression in compressions:
             # Calculate Exec Time
             compression_algo = compressions[compression]
-            start = perf_counter()
             compressedImage = compression_algo(original_image)
-            end = perf_counter()
-            exec_time_data.update({compression:start-end})
             # Save Compressed Image
             saved_path = f"{KODAK_OUTPUT}/{compression}/{filename}"
             compressedImage.save(saved_path)
